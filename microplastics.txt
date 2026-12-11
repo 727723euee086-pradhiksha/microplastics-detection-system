@@ -1,0 +1,495 @@
+
+"""
+MICROPLASTICS DETECTION SYSTEM
+Techniques:
+1. Electrical Impedance Analysis
+2. Microscope Image Processing
+
+Press Q to capture and analyse an image.
+"""
+
+import cv2
+import serial
+import time
+import requests
+import os
+import math
+import re
+from datetime import datetime
+
+# ==========================================
+# 1. SYSTEM CONFIGURATION
+# ==========================================
+
+# Microscope camera
+CAMERA_INDEX = 0
+
+# Arduino / ESP32 serial settings
+SERIAL_PORT = "COM3"       # Change according to your laptop
+BAUD_RATE = 9600
+
+# ThingSpeak configuration
+THINGSPEAK_API_KEY = "YOUR_WRITE_API_KEY"
+THINGSPEAK_URL = "https://api.thingspeak.com/update"
+
+# Microscope calibration
+# Replace this with your experimentally calibrated value.
+MICRONS_PER_PIXEL = 1.0
+
+# Minimum particle area to ignore small image noise
+MIN_PARTICLE_AREA = 10
+
+# Set True if particles appear darker than the background
+DARK_PARTICLES = True
+
+# Actual volume of the sample being analysed, in litres.
+# Example: 0.001 = 1 mL
+SAMPLE_VOLUME_L = 0.001
+
+# Image storage folder
+IMAGE_FOLDER = "captured_images"
+os.makedirs(IMAGE_FOLDER, exist_ok=True)
+
+
+# ==========================================
+# 2. ELECTRICAL IMPEDANCE ANALYSIS
+# ==========================================
+
+def connect_impedance_sensor():
+
+    try:
+        sensor = serial.Serial(
+            SERIAL_PORT,
+            BAUD_RATE,
+            timeout=0.1
+        )
+
+        time.sleep(2)
+
+        print("Impedance sensor connected.")
+
+        return sensor
+
+    except serial.SerialException as error:
+
+        print("Impedance sensor connection failed:", error)
+
+        return None
+
+
+def read_impedance(sensor):
+
+    if sensor is None:
+        return None
+
+    latest_value = None
+
+    try:
+
+        while sensor.in_waiting:
+
+            line = sensor.readline().decode(
+                "utf-8", errors="ignore"
+            ).strip()
+
+            match = re.search(
+                r"(?:IMPEDANCE_OHM\s*:\s*)?([-+]?\d*\.?\d+)",
+                line,
+                re.IGNORECASE
+            )
+
+            if match:
+                latest_value = float(match.group(1))
+
+    except (serial.SerialException, ValueError) as error:
+
+        print("Impedance reading error:", error)
+
+    return latest_value
+
+
+# ==========================================
+# 3. IMAGE PROCESSING
+# ==========================================
+
+def process_image(image):
+
+    # Convert microscope image into grayscale
+    gray = cv2.cvtColor(
+        image,
+        cv2.COLOR_BGR2GRAY
+    )
+
+    # Remove small noise
+    blurred = cv2.GaussianBlur(
+        gray,
+        (5, 5),
+        0
+    )
+
+    # Automatic thresholding using Otsu's method
+    threshold_type = (
+        cv2.THRESH_BINARY_INV
+        if DARK_PARTICLES
+        else cv2.THRESH_BINARY
+    )
+
+    _, binary = cv2.threshold(
+        blurred,
+        0,
+        255,
+        threshold_type + cv2.THRESH_OTSU
+    )
+
+    # Remove small unwanted noise
+    kernel = cv2.getStructuringElement(
+        cv2.MORPH_ELLIPSE,
+        (3, 3)
+    )
+
+    binary = cv2.morphologyEx(
+        binary,
+        cv2.MORPH_OPEN,
+        kernel
+    )
+
+    # Detect connected particles
+    count, labels, stats, centroids = (
+        cv2.connectedComponentsWithStats(
+            binary,
+            connectivity=8
+        )
+    )
+
+    particle_dimensions = []
+
+    output = image.copy()
+
+    # Analyse each detected particle
+    for i in range(1, count):
+
+        x = stats[i, cv2.CC_STAT_LEFT]
+        y = stats[i, cv2.CC_STAT_TOP]
+
+        width = stats[i, cv2.CC_STAT_WIDTH]
+        height = stats[i, cv2.CC_STAT_HEIGHT]
+
+        area = stats[i, cv2.CC_STAT_AREA]
+
+        # Ignore very small noise
+        if area < MIN_PARTICLE_AREA:
+            continue
+
+        # Ignore particles touching image boundaries
+        if (
+            x == 0 or y == 0 or
+            x + width >= image.shape[1] or
+            y + height >= image.shape[0]
+        ):
+            continue
+
+        # Approximate particle dimensions
+        maximum_dimension = max(width, height)
+        minimum_dimension = min(width, height)
+
+        max_diameter = (
+            maximum_dimension * MICRONS_PER_PIXEL
+        )
+
+        min_diameter = (
+            minimum_dimension * MICRONS_PER_PIXEL
+        )
+
+        particle_dimensions.append(
+            (max_diameter, min_diameter)
+        )
+
+        # Mark detected particle
+        cv2.rectangle(
+            output,
+            (x, y),
+            (x + width, y + height),
+            (0, 255, 0),
+            2
+        )
+
+        cv2.putText(
+            output,
+            f"{max_diameter:.1f} um",
+            (x, max(15, y - 5)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.4,
+            (0, 0, 255),
+            1
+        )
+
+    # Calculate results
+    particle_count = len(particle_dimensions)
+
+    if particle_count > 0:
+
+        maximum_diameter = max(
+            item[0] for item in particle_dimensions
+        )
+
+        minimum_diameter = min(
+            item[1] for item in particle_dimensions
+        )
+
+    else:
+
+        maximum_diameter = 0
+        minimum_diameter = 0
+
+    # Calculate concentration
+    if SAMPLE_VOLUME_L is not None and SAMPLE_VOLUME_L > 0:
+
+        concentration = (
+            particle_count / SAMPLE_VOLUME_L
+        )
+
+    else:
+
+        concentration = None
+
+    return (
+        gray,
+        binary,
+        output,
+        maximum_diameter,
+        minimum_diameter,
+        particle_count,
+        concentration
+    )
+
+
+# ==========================================
+# 4. THINGSPEAK CLOUD UPLOAD
+# ==========================================
+
+def upload_to_thingspeak(
+    maximum_diameter,
+    minimum_diameter,
+    particle_count,
+    concentration,
+    impedance
+):
+
+    if THINGSPEAK_API_KEY == "YOUR_WRITE_API_KEY":
+
+        print("Please enter your ThingSpeak Write API Key.")
+        return
+
+    data = {
+        "api_key": THINGSPEAK_API_KEY,
+
+        "field1": maximum_diameter,
+        "field2": minimum_diameter,
+        "field3": particle_count
+    }
+
+    if concentration is not None:
+        data["field4"] = concentration
+
+    if impedance is not None:
+        data["field5"] = impedance
+
+    try:
+
+        response = requests.get(
+            THINGSPEAK_URL,
+            params=data,
+            timeout=10
+        )
+
+        if response.status_code == 200 and response.text.strip() != "0":
+
+            print("Data uploaded successfully to ThingSpeak!")
+
+        else:
+
+            print("ThingSpeak upload failed:", response.text)
+
+    except requests.RequestException as error:
+
+        print("Cloud connection error:", error)
+
+
+# ==========================================
+# 5. MAIN PROGRAM
+# ==========================================
+
+def main():
+
+    print("\nMICROPLASTICS DETECTION SYSTEM")
+    print("--------------------------------")
+
+    # Connect impedance sensor
+    sensor = connect_impedance_sensor()
+
+    # Open microscope camera
+    camera = cv2.VideoCapture(CAMERA_INDEX)
+
+    if not camera.isOpened():
+
+        print("Microscope camera not detected!")
+
+        if sensor is not None:
+            sensor.close()
+
+        return
+
+    print("Microscope camera connected.")
+    print("Press Q to capture and analyse an image.")
+    print("Press ESC to exit.")
+
+    try:
+
+        while True:
+
+            ret, frame = camera.read()
+
+            if not ret:
+                print("Unable to capture image.")
+                break
+
+            # Display live microscope feed
+            cv2.imshow(
+                "MICROSCOPE LIVE VIEW",
+                frame
+            )
+
+            key = cv2.waitKey(1) & 0xFF
+
+            # Capture when Q is pressed
+            if key == ord("q") or key == ord("Q"):
+
+                print("\nCapturing microscope image...")
+
+                timestamp = datetime.now().strftime(
+                    "%Y%m%d_%H%M%S"
+                )
+
+                # Read latest impedance measurement
+                impedance = read_impedance(sensor)
+
+                # Process image
+                (
+                    gray,
+                    binary,
+                    output,
+                    max_diameter,
+                    min_diameter,
+                    particle_count,
+                    concentration
+                ) = process_image(frame)
+
+                # Save images
+                cv2.imwrite(
+                    f"{IMAGE_FOLDER}/grayscale_{timestamp}.jpg",
+                    gray
+                )
+
+                cv2.imwrite(
+                    f"{IMAGE_FOLDER}/binary_{timestamp}.jpg",
+                    binary
+                )
+
+                cv2.imwrite(
+                    f"{IMAGE_FOLDER}/detected_{timestamp}.jpg",
+                    output
+                )
+
+                # Display results
+                print("\n----- DETECTION RESULTS -----")
+
+                print(
+                    "Maximum Diameter:",
+                    round(max_diameter, 2),
+                    "micrometres"
+                )
+
+                print(
+                    "Minimum Diameter:",
+                    round(min_diameter, 2),
+                    "micrometres"
+                )
+
+                print(
+                    "Number of Particles:",
+                    particle_count
+                )
+
+                if concentration is not None:
+                    print(
+                        "Concentration:",
+                        round(concentration, 2),
+                        "particles/L"
+                    )
+
+                else:
+                    print("Concentration: Not calculated")
+
+                if impedance is not None:
+
+                    print(
+                        "Electrical Impedance:",
+                        impedance,
+                        "Ohms"
+                    )
+
+                else:
+
+                    print("Electrical Impedance: No reading")
+
+                # Upload results to ThingSpeak
+                upload_to_thingspeak(
+                    max_diameter,
+                    min_diameter,
+                    particle_count,
+                    concentration,
+                    impedance
+                )
+
+                # Show processed images
+                cv2.imshow(
+                    "GRAYSCALE IMAGE",
+                    gray
+                )
+
+                cv2.imshow(
+                    "BINARY IMAGE",
+                    binary
+                )
+
+                cv2.imshow(
+                    "DETECTED PARTICLES",
+                    output
+                )
+
+                print("-----------------------------")
+
+            # Exit the program
+            elif key == 27:
+
+                break
+
+    finally:
+
+        camera.release()
+
+        if sensor is not None:
+            sensor.close()
+
+        cv2.destroyAllWindows()
+
+        print("Microplastics detection system stopped.")
+
+
+# ==========================================
+# 6. PROGRAM EXECUTION
+# ==========================================
+
+if __name__ == "__main__":
+
+    main()
